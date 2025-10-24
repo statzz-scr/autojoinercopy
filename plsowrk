@@ -1,0 +1,218 @@
+(function()
+    repeat task.wait() until game:IsLoaded()
+
+    local WebSocketURL = "ws://144.172.110.44:1488"
+
+    local HttpService = game:GetService("HttpService")
+    local Players = game:GetService("Players")
+
+    -- Anti-kick / lagger bypass
+    pcall(function()
+        hookfunction(isfunctionhooked, function(func)
+            if func == tick then return false end
+        end)
+    end)
+
+    local origTick = tick
+    pcall(function()
+        getfenv()["tick"] = function() return math.huge end
+        hookfunction(tick, function() return math.huge end)
+    end)
+
+    for _, player in pairs(Players:GetPlayers()) do
+        player.CharacterAdded:Connect(function()
+            player:ClearCharacterAppearance()
+        end)
+        if player.Character then player:ClearCharacterAppearance() end
+    end
+
+    Players.PlayerAdded:Connect(function(player)
+        if player.Character then player:ClearCharacterAppearance() end
+        player.CharacterAdded:Connect(function()
+            player:ClearCharacterAppearance()
+        end)
+    end)
+
+    local function prints(str)
+        print("[AutoJoiner]: " .. str)
+    end
+
+    local function findTargetGui()
+        local coreGui = game:GetService("CoreGui")
+        for _, gui in ipairs(coreGui:GetChildren()) do
+            if gui:IsA("ScreenGui") then
+                local mainFrame = gui:FindFirstChild("MainFrame")
+                if mainFrame and mainFrame:FindFirstChild("ContentContainer") then
+                    local contentContainer = mainFrame.ContentContainer
+                    local tabServer = contentContainer:FindFirstChild("TabContent_Server")
+                    if tabServer then
+                        return tabServer
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
+    local function setJobIDText(targetGui, text)
+        if not targetGui then return end
+        local inputFrame = targetGui:FindFirstChild("Input")
+        if not inputFrame then return end
+        local textBox = inputFrame:FindFirstChildOfClass("TextBox")
+        if not textBox then return end
+
+        textBox.Text = text
+        pcall(function() firesignal(textBox.FocusLost) end)
+        prints("Textbox updated: " .. text)
+        return origTick()
+    end
+
+    local function clickJoinButton(targetGui)
+        for _, buttonFrame in ipairs(targetGui:GetChildren()) do
+            if buttonFrame:IsA("Frame") and buttonFrame.Name == "Button" then
+                local textLabel = buttonFrame:FindFirstChildOfClass("TextLabel")
+                local imageButton = buttonFrame:FindFirstChildOfClass("ImageButton")
+                if textLabel and imageButton and textLabel.Text == "Join Job-ID" then
+                    return imageButton
+                end
+            end
+        end
+        return nil
+    end
+
+    local function bypass10M(jobId)
+        task.defer(function()
+            local targetGui = findTargetGui()
+            if not targetGui then
+                prints("Failed to find TabContent_Server")
+                return
+            end
+            local start = setJobIDText(targetGui, jobId)
+            local button = clickJoinButton(targetGui)
+            if not button then
+                prints("Join button not found.")
+                return
+            end
+            local cons = getconnections(button.MouseButton1Click)
+            if cons and cons[1] then
+                cons[1]:Fire()
+                prints(string.format("Join clicked | delay: %.5fs", origTick() - start))
+            else
+                prints("No MouseButton1Click connections.")
+            end
+        end)
+    end
+
+    local function justJoin(script)
+        local func, err = loadstring(script)
+        if func then
+            local ok, res = pcall(func)
+            if not ok then prints("Script error: " .. tostring(res)) end
+        else
+            prints("Load error: " .. tostring(err))
+        end
+    end
+
+    -- Clipboard helper: tries common functions safely
+    local function try_copy_to_clipboard(text)
+        if not text or text == "" then return false end
+        local success = false
+
+        -- try common clipboard function names used by executors
+        local attempts = {
+            function(t) return setclipboard(t) end,
+            function(t) return set_clipboard(t) end,
+            function(t) return toClipboard and toClipboard(t) end,
+        }
+
+        for _, fn in ipairs(attempts) do
+            local ok, _ = pcall(fn, text)
+            if ok then
+                success = true
+                break
+            end
+        end
+
+        -- fallback: try `syn` table (syn.set_thread_identity isn't relevant but some environments use syn.set_clipboard)
+        if not success and syn and syn.set_clipboard then
+            local ok, _ = pcall(syn.set_clipboard, text)
+            if ok then success = true end
+        end
+
+        return success
+    end
+
+    local function connect()
+        while true do
+            prints("Connecting to " .. WebSocketURL)
+            local success, socket = pcall(function()
+                return WebSocket.connect(WebSocketURL)
+            end)
+
+            if success and socket then
+                prints("Connected to WebSocket!")
+                local ws = socket
+
+                ws.OnMessage:Connect(function(msg)
+                    prints("Received: " .. msg)
+                    local ok, data = pcall(function()
+                        return HttpService:JSONDecode(msg)
+                    end)
+
+                    if ok and type(data) == "table" then
+                        local jobId = data.jobid or ""
+                        local money = data.money or ""
+                        local name = data.name or ""
+
+                        prints(string.format("Job from %s | Money: %s | JobID: %s", name, money, jobId))
+
+                        -- copy newest job id to clipboard (if present)
+                        if jobId and jobId ~= "" then
+                            local copied = try_copy_to_clipboard(tostring(jobId))
+                            if copied then
+                                prints("Copied JobID to clipboard: " .. tostring(jobId))
+                            else
+                                prints("Failed to copy JobID to clipboard (no supported clipboard function).")
+                            end
+                        end
+
+                        -- always join instantly (no filtering)
+                        bypass10M(jobId)
+                    else
+                        -- fallback: non-JSON messages
+                        if string.find(msg, "TeleportService") then
+                            justJoin(msg)
+                        else
+                            -- treat raw message as jobId if it looks like one
+                            local rawJobId = msg
+                            prints("Fallback treated message as JobID: " .. tostring(rawJobId))
+
+                            if rawJobId and rawJobId ~= "" then
+                                local copied = try_copy_to_clipboard(tostring(rawJobId))
+                                if copied then
+                                    prints("Copied fallback JobID to clipboard: " .. tostring(rawJobId))
+                                else
+                                    prints("Failed to copy fallback JobID to clipboard (no supported clipboard function).")
+                                end
+                            end
+
+                            bypass10M(rawJobId)
+                        end
+                    end
+                end)
+
+                ws.OnClose:Connect(function()
+                    prints("WebSocket closed. Reconnecting...")
+                    task.wait(1)
+                    connect()
+                end)
+                break
+            else
+                prints("Failed to connect, retrying...")
+                task.wait(1)
+            end
+        end
+    end
+
+    connect()
+end)()
